@@ -16,3 +16,11 @@ services/album-exporter/config.yaml
 
 # person-album
 services/person-album/config.yaml
+
+# locked-mover
+services/locked-mover/config.yaml
+
+# film-scans
+services/film-scans/config.yaml
+
+/test

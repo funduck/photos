@@ -3,7 +3,7 @@ name: immich
 services:
   immich-server:
     container_name: immich_server
-    image: ghcr.io/immich-app/immich-server:v3
+    image: ghcr.io/immich-app/immich-server:v3.3.1
     volumes:
       - /etc/localtime:/etc/localtime:ro
       - $IMMICH_DIR/library:/data # Assets are stored separately on host for performance
@@ -11,8 +11,8 @@ services:
     environment:
       TZ: Asia/Tbilisi
       DB_PASSWORD: ${DB_PASSWORD}
-    expose:
-      - 2283
+    ports:
+      - 2283:2283
     depends_on:
       - redis
       - database
@@ -28,7 +28,7 @@ services:
   immich-machine-learning:
     container_name: immich_machine_learning
     # No hardware acceleration on macOS/Docker Desktop — plain CPU image
-    image: ghcr.io/immich-app/immich-machine-learning:v3
+    image: ghcr.io/immich-app/immich-machine-learning:v3.3.1
     volumes:
       - $IMMICH_DIR/ml-model-cache:/cache
     restart: unless-stopped
@@ -144,9 +144,39 @@ services:
     cap_drop:
       - NET_RAW
 
+  locked-mover:
+    container_name: locked_mover
+    # Optional: started only with COMPOSE_PROFILES=locked-mover (see README).
+    profiles: [locked-mover]
+    build: ./services/locked-mover
+    environment:
+      TZ: Asia/Tbilisi
+      LOCKED_MOVER_ADMIN_API_KEY: ${LOCKED_MOVER_ADMIN_API_KEY:-}
+      # One API key per Immich account whose locked photos are moved;
+      # config.yaml lists them. Add a line here for another account.
+      LOCKED_MOVER_API_KEY_OLEG: ${LOCKED_MOVER_API_KEY_OLEG:-}
+      LOCKED_MOVER_API_KEY_KATE: ${LOCKED_MOVER_API_KEY_KATE:-}
+      # The read-only role db-role.sh creates.
+      LOCKED_MOVER_DB_PASSWORD: ${LOCKED_MOVER_DB_PASSWORD:-}
+    volumes:
+      # Copy config.example.yaml to config.yaml first, or docker creates a directory here.
+      - ./services/locked-mover/config.yaml:/config/config.yaml:ro
+      # The locked folders are inside $STORAGE_DIR, so a move is a rename.
+      - $STORAGE_DIR:/data
+      - locked_mover:/state
+    depends_on:
+      - immich-server
+      - database
+    restart: unless-stopped
+    user: "503:20"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
+
   caddy:
     container_name: caddy
-    image: caddy:2-alpine
+    image: caddy:alpine
     volumes:
       - ./services/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
@@ -175,3 +205,4 @@ volumes:
   caddy_config:
   album_exporter:
   person_album:
+  locked_mover:

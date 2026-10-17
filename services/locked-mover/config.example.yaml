@@ -1,0 +1,53 @@
+# locked-mover config. Copy to config.yaml (gitignored), which compose mounts
+# read-only at /config/config.yaml. ${VAR} is expanded from the environment.
+
+# Reached over the compose network; no need to go through Caddy.
+immich_url: http://immich-server:2283
+
+# Scans libraries and reads job queues, which only an admin can. An admin's
+# key with library.read, library.update, queue.read.
+admin_api_key: ${LOCKED_MOVER_ADMIN_API_KEY}
+
+# One key per account whose locked photos are moved, with user.read and
+# asset.update. The owner of a photo picks the key that locks its new asset.
+# An empty entry (variable not set) is ignored. docker-compose.yml passes one
+# variable per account.
+api_keys:
+  - ${LOCKED_MOVER_API_KEY_OLEG}
+  - ${LOCKED_MOVER_API_KEY_KATE}
+
+# An API key can't see locked assets, so they are found in Immich's database,
+# as the read-only role db-role.sh creates.
+db_url: postgres://locked_mover_ro:${LOCKED_MOVER_DB_PASSWORD}@database:5432/immich?sslmode=disable
+
+poll_interval: 15m
+# How long to wait for Immich to import the moved files before trying again
+# next pass.
+queue_timeout: 30m
+# Logs what would be moved and changes nothing, not even state. Flip once the
+# log lists the right photos.
+dry_run: true
+
+# The folder inside each user's top-level folder that locked files go to:
+# Oleg/pixel/x.jpg becomes Oleg/Locked/pixel/x.jpg. It must not be hidden:
+# Immich does not import hidden folders.
+locked_dir: Locked
+
+# Where Immich sees $STORAGE_DIR, and where this container does. The local
+# side is checked first: if it is empty (volume not mounted), the pass is skipped.
+paths:
+  immich: /mnt/media/library
+  local: /data
+
+state:
+  # One DB for all jobs, on the locked_mover volume.
+  path: /state/state.db
+  # A failed step is retried with exponential backoff, then parked.
+  max_attempts: 5
+  retry_backoff: 1m
+  retry_max: 6h
+
+# One job per external library whose locked photos are moved.
+jobs:
+  - name: oleg
+    library: "Oleg" # library name, or its ID if several share the name

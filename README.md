@@ -11,6 +11,7 @@
   - [Backups](#backups)
 - [Album Export](#album-export)
 - [Person Albums](#person-albums)
+- [Locked Photos](#locked-photos)
 - [Duplicates Resolution](#duplicates-resolution)
 - [What's missing / TODO](#whats-missing--todo)
 
@@ -143,6 +144,16 @@ An optional extra that fills Immich albums by face. `services/person-album/` add
 4. `docker compose up -d --build person-album`. It defaults to **dry run**: check the log, then set `dry_run: false` and `docker compose restart person-album`.
 
 `docker compose run --rm person-album -report` shows per-job totals and failures. `services/person-album/README.md` has the details.
+
+## Locked Photos
+An optional extra for the Immich **Locked folder**. When you move a photo there, `services/locked-mover/` moves its file into `$STORAGE_DIR/<User>/Locked/`, so the folders you browse match what Immich hides. Immich imports the file again, and the service locks the new asset.
+
+* **It hides photos in Immich only.** `Locked/` is still backed up to S3 and visible on disk.
+* **To Immich, the moved file is new.** Faces, edits and album membership are lost. Live photos with a separate video file are skipped; Pixel motion photos are moved.
+* **The original stays on the phone and in the syncthing temp folder.** Ingest won't copy it back.
+* **It never overwrites, and checks the volume is mounted first.** The old asset goes to the Immich trash once the scan finds its file gone.
+
+An API key can't see locked assets, so it finds them in Immich's Postgres as a read-only role. Setup (that role, API keys) is in `services/locked-mover/README.md`. Add `locked-mover` to `COMPOSE_PROFILES`. It starts in dry run. `docker compose run --rm locked-mover -report` shows progress.
 
 ## Duplicates Resolution
 Immich has a built-in functionality but when there are just too many duplicates with same names you can use `scripts/duplicate_resolver.py` to automatically delete these duplicates. 
