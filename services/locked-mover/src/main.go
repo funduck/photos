@@ -119,7 +119,7 @@ func passAll(ctx context.Context, s *Service) {
 		}
 		if res != (PassResult{}) {
 			s.log.Info("pass done", "job", j.Name, "would_do", res.Planned, "moved", res.Moved,
-				"locked", res.Locked, "skipped", res.Skipped, "failed", res.Failed)
+				"locked", res.Locked, "skipped", res.Skipped, "deleted", res.Deleted, "failed", res.Failed)
 		}
 	}
 }
@@ -152,6 +152,19 @@ func printReport(ctx context.Context, store *Store, cfg Config) error {
 		}
 		for _, n := range notes {
 			fmt.Printf("  %s  %s: %s\n", n.OldPath, n.Step, n.Note)
+		}
+
+		deleted, err := store.Purges(ctx, j.Name, PurgeDeleted)
+		if err != nil {
+			return err
+		}
+		left, err := store.Purges(ctx, j.Name, PurgeLeft)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("  trashed locked photos: deleted %d, left %d\n", len(deleted), len(left))
+		for _, p := range left {
+			fmt.Printf("  %s  left: %s\n", p.Path, p.Note)
 		}
 	}
 	return nil

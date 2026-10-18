@@ -58,15 +58,32 @@ func (w *world) add(rel, visibility string) *DBAsset {
 		LibraryID:  w.lib.ID,
 		Path:       path.Join("/mnt/media/library", rel),
 		Visibility: visibility,
+		Status:     "active",
 	}
 	w.assets = append(w.assets, a)
 	return a
+}
+
+// trash does what deleting a photo from the viewer does.
+func (w *world) trash(a *DBAsset, at time.Time) {
+	a.Deleted, a.Status, a.TrashedAt = true, "trashed", at
 }
 
 func (w *world) Locked(_ context.Context, libraryID string) ([]DBAsset, error) {
 	var out []DBAsset
 	for _, a := range w.assets {
 		if a.LibraryID == libraryID && a.Visibility == "locked" && !a.Deleted {
+			out = append(out, *a)
+		}
+	}
+	return out, nil
+}
+
+func (w *world) Trashed(_ context.Context, libraryID string, before time.Time) ([]DBAsset, error) {
+	var out []DBAsset
+	for _, a := range w.assets {
+		if a.LibraryID == libraryID && a.Visibility == "locked" && a.Status == "trashed" &&
+			!a.IsOffline && !a.TrashedAt.After(before) {
 			out = append(out, *a)
 		}
 	}
@@ -364,5 +381,119 @@ func TestEmbeddedMotionPhotoIsMoved(t *testing.T) {
 	}
 	if !w.exists("Oleg/Locked/pixel/PXL_1.MP.jpg") {
 		t.Fatal("motion photo was not moved")
+	}
+}
+
+func TestTrashedLockedPhotoIsDeletedAfterDelay(t *testing.T) {
+	w := newWorld(t)
+	w.write("Oleg/Locked/pixel/old.jpg")
+	w.write("Oleg/Locked/pixel/old.jpg.xmp")
+	w.write("Oleg/Locked/pixel/new.jpg")
+	w.write("Oleg/pixel/keep.jpg")
+	old := w.add("Oleg/Locked/pixel/old.jpg", "locked")
+	recent := w.add("Oleg/Locked/pixel/new.jpg", "locked")
+	w.add("Oleg/pixel/keep.jpg", "timeline")
+	w.trash(old, time.Now().Add(-2*time.Hour))
+	w.trash(recent, time.Now().Add(-time.Minute))
+	s := newService(t, w, &account{w: w, id: "u1"})
+
+	if res := pass(t, s); res.Deleted != 1 || res.Failed != 0 {
+		t.Fatalf("result = %+v, want 1 deleted", res)
+	}
+	if w.exists("Oleg/Locked/pixel/old.jpg") || w.exists("Oleg/Locked/pixel/old.jpg.xmp") {
+		t.Fatal("trashed photo or its sidecar is still on disk")
+	}
+	if !w.exists("Oleg/Locked/pixel/new.jpg") {
+		t.Fatal("deleted a photo trashed less than trash_delay ago")
+	}
+	if !w.exists("Oleg/pixel/keep.jpg") {
+		t.Fatal("deleted an unrelated photo")
+	}
+
+	// Without a watcher the row stays until a scan: it is not counted again.
+	if res := pass(t, s); res.Deleted != 0 {
+		t.Fatalf("second pass = %+v, want nothing deleted", res)
+	}
+}
+
+func TestTrashedLockedPhotoOutsideLockedDirIsLeft(t *testing.T) {
+	w := newWorld(t)
+	w.write("Oleg/pixel/live.heic")
+	a := w.add("Oleg/pixel/live.heic", "locked")
+	w.trash(a, time.Now().Add(-2*time.Hour))
+	s := newService(t, w, &account{w: w, id: "u1"})
+
+	if res := pass(t, s); res.Deleted != 0 {
+		t.Fatalf("result = %+v, want nothing deleted", res)
+	}
+	if !w.exists("Oleg/pixel/live.heic") {
+		t.Fatal("deleted a file outside the locked folder")
+	}
+	left, _ := s.store.Purges(context.Background(), job.Name, PurgeLeft)
+	if len(left) != 1 || left[0].AssetID != a.ID || left[0].Note == "" {
+		t.Fatalf("left = %+v, want the asset recorded with a note", left)
+	}
+}
+
+func TestRestoredPhotoIsNotDeleted(t *testing.T) {
+	w := newWorld(t)
+	w.write("Oleg/Locked/pixel/a.jpg")
+	a := w.add("Oleg/Locked/pixel/a.jpg", "locked")
+	w.trash(a, time.Now().Add(-2*time.Hour))
+	s := newService(t, w, &account{w: w, id: "u1"})
+	// Restored between the listing and the delete.
+	s.db = restoringDB{w, a}
+
+	if res := pass(t, s); res.Deleted != 0 || res.Failed != 0 {
+		t.Fatalf("result = %+v, want nothing deleted", res)
+	}
+	if !w.exists("Oleg/Locked/pixel/a.jpg") {
+		t.Fatal("deleted a restored photo")
+	}
+	if done, _ := s.store.Purged(context.Background(), job.Name, a.ID); done {
+		t.Fatal("recorded a restored photo")
+	}
+}
+
+// restoringDB restores asset as soon as the trash has been listed.
+type restoringDB struct {
+	*world
+	asset *DBAsset
+}
+
+func (r restoringDB) Trashed(ctx context.Context, libraryID string, before time.Time) ([]DBAsset, error) {
+	out, err := r.world.Trashed(ctx, libraryID, before)
+	r.asset.Deleted, r.asset.Status, r.asset.TrashedAt = false, "active", time.Time{}
+	return out, err
+}
+
+func TestDryRunDeletesNothingTrashed(t *testing.T) {
+	w := newWorld(t)
+	w.write("Oleg/Locked/pixel/a.jpg")
+	a := w.add("Oleg/Locked/pixel/a.jpg", "locked")
+	w.trash(a, time.Now().Add(-2*time.Hour))
+	s := newService(t, w, &account{w: w, id: "u1"})
+	s.cfg.DryRun = true
+
+	if res := pass(t, s); res.Planned != 1 || res.Deleted != 0 {
+		t.Fatalf("result = %+v, want 1 planned", res)
+	}
+	if !w.exists("Oleg/Locked/pixel/a.jpg") {
+		t.Fatal("dry run deleted the file")
+	}
+	if done, _ := s.store.Purged(context.Background(), job.Name, a.ID); done {
+		t.Fatal("dry run wrote state")
+	}
+}
+
+func TestTrashedPhotoAlreadyGoneIsRecorded(t *testing.T) {
+	w := newWorld(t)
+	w.write("Oleg/pixel/other.jpg") // keeps the data dir looking mounted
+	a := w.add("Oleg/Locked/pixel/gone.jpg", "locked")
+	w.trash(a, time.Now().Add(-2*time.Hour))
+	s := newService(t, w, &account{w: w, id: "u1"})
+
+	if res := pass(t, s); res.Deleted != 1 || res.Failed != 0 {
+		t.Fatalf("result = %+v, want it counted as deleted", res)
 	}
 }

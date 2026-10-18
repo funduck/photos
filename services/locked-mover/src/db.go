@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
@@ -18,7 +19,9 @@ type DBAsset struct {
 	Path       string // originalPath, as Immich sees it
 	Visibility string // timeline, archive, hidden or locked
 	IsOffline  bool
-	Deleted    bool // deletedAt is set: trashed, which an offline asset also is
+	Deleted    bool      // deletedAt is set: trashed, which an offline asset also is
+	Status     string    // active, trashed or deleted (trash emptied, removal queued)
+	TrashedAt  time.Time // deletedAt, or zero
 	// MotionPath is the originalPath of a live photo's video part, or "". A
 	// motion photo (Pixel .MP.jpg) has the video embedded, and Immich extracts
 	// it into its own storage, so its path is outside the library.
@@ -76,7 +79,7 @@ func (d *ImmichDB) check(ctx context.Context) error {
 // photo video part, if any.
 const (
 	assetColumns = `a.id::text, a."ownerId"::text, a."libraryId"::text, a."originalPath", a.visibility::text,
-	a."isOffline", a."deletedAt" IS NOT NULL, coalesce(m."originalPath", '')`
+	a."isOffline", a."deletedAt" IS NOT NULL, a.status::text, a."deletedAt", coalesce(m."originalPath", '')`
 	assetFrom = ` FROM asset a LEFT JOIN asset m ON m.id = a."livePhotoVideoId"`
 )
 
@@ -86,6 +89,31 @@ func (d *ImmichDB) Locked(ctx context.Context, libraryID string) ([]DBAsset, err
 		`SELECT `+assetColumns+assetFrom+`
 		  WHERE a."libraryId" = $1 AND a.visibility = 'locked' AND a."deletedAt" IS NULL
 		  ORDER BY a."originalPath"`, libraryID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []DBAsset
+	for rows.Next() {
+		a, err := scanAsset(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// Trashed lists the library's locked assets that went to the trash before
+// before and are still online. Locked assets are trashed only by deleting one
+// from the photo viewer; the Trash page does not show them.
+func (d *ImmichDB) Trashed(ctx context.Context, libraryID string, before time.Time) ([]DBAsset, error) {
+	rows, err := d.db.QueryContext(ctx,
+		`SELECT `+assetColumns+assetFrom+`
+		  WHERE a."libraryId" = $1 AND a.visibility = 'locked' AND a.status = 'trashed'
+		    AND NOT a."isOffline" AND a."deletedAt" <= $2
+		  ORDER BY a."originalPath"`, libraryID, before)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +154,9 @@ func (d *ImmichDB) ByPath(ctx context.Context, libraryID, path string) (DBAsset,
 func scanAsset(r interface{ Scan(...any) error }) (DBAsset, error) {
 	var a DBAsset
 	var libraryID sql.NullString
-	err := r.Scan(&a.ID, &a.OwnerID, &libraryID, &a.Path, &a.Visibility, &a.IsOffline, &a.Deleted, &a.MotionPath)
-	a.LibraryID = libraryID.String
+	var trashedAt sql.NullTime
+	err := r.Scan(&a.ID, &a.OwnerID, &libraryID, &a.Path, &a.Visibility, &a.IsOffline, &a.Deleted,
+		&a.Status, &trashedAt, &a.MotionPath)
+	a.LibraryID, a.TrashedAt = libraryID.String, trashedAt.Time
 	return a, err
 }

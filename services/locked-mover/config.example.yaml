@@ -33,6 +33,12 @@ dry_run: true
 # Immich does not import hidden folders.
 locked_dir: Locked
 
+# Deleting a locked photo from the photo viewer puts it in the trash, which
+# does not show locked photos. After this long its file in the locked folder
+# is deleted from disk. Until then it can only be brought back with "Restore
+# all" on the Trash page. 0 deletes it on the next pass.
+trash_delay: 1h
+
 # Where Immich sees $STORAGE_DIR, and where this container does. The local
 # side is checked first: if it is empty (volume not mounted), the pass is skipped.
 paths:

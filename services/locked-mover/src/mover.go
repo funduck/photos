@@ -86,6 +86,20 @@ func moveFile(src, dst string) error {
 	return os.Rename(src, dst)
 }
 
+// sidecars lists the names an XMP sidecar of p may have: x.jpg.xmp and x.xmp.
+func sidecars(p string) []string {
+	return []string{p + ".xmp", strings.TrimSuffix(p, filepath.Ext(p)) + ".xmp"}
+}
+
+// removeFile deletes p and reports whether it was there.
+func removeFile(p string) (bool, error) {
+	err := os.Remove(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // mounted reports whether dir has any entries. An unmounted /Volumes/...
 // leaves an empty directory behind. Nothing could be moved out of it anyway,
 // since every source would be missing, but each of those failures would use

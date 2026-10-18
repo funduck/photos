@@ -14,12 +14,13 @@ The service keeps track of each locked asset it has seen in a SQLite state DB on
 * **To Immich, the moved file is new.** Faces, edits, favourites and album membership are lost.
 * **The new asset is briefly visible.** It is on the timeline from the scan until the lock, usually less than a minute.
 * **Live photos with a separate video file (iPhone HEIC + MOV) are skipped,** because the video would be left behind. Motion photos with the video inside the file (Pixel `.MP.jpg`) are moved: Immich extracts the video again from the moved file. So are files directly in `$STORAGE_DIR`, outside a user's folder. `-report` lists every skip.
+* **Deleting a photo from the Locked folder deletes its file.** Select it and choose Delete, and Immich deletes it at once, file and all. If you open it and delete it from the photo viewer, Immich puts it in the trash instead. The Trash page doesn't show locked photos, so it would sit there unseen until the trash is emptied. The service deletes that file, and its `.xmp` sidecar, once the photo has been in the trash for `trash_delay` (default 1h). Only files in a `Locked/` folder are deleted. A trashed locked photo anywhere else is left alone and listed by `-report`. The S3 backup keeps its copy (`rclone copy` never deletes), and Immich's thumbnails of it stay in `$IMMICH_DIR`.
 * **Unlocking is not undone.** If you take a moved photo out of the Locked folder, it stays in `Locked/` on disk, and the service leaves it alone.
 * **The original stays on the phone and in the syncthing temp folder.** Ingest won't copy it back.
 * **It never overwrites.** If the target name is taken, the file gets `-<asset ID prefix>` before its extension. It also skips the pass if `$STORAGE_DIR` looks empty (volume not mounted).
 
 ## Why it works this way
-* **An API key can't see locked assets** (Immich v3.3.1 checks `hasElevatedPermission`, which only a PIN session has). So the service finds them in Immich's Postgres instead, as a role that can only read the `asset` table. For the same reason it saves the new asset's ID before locking it, and it can't delete the old asset itself.
+* **An API key can't see locked assets** (Immich v3.3.1 checks `hasElevatedPermission`, which only a PIN session has). So the service finds them in Immich's Postgres instead, as a role that can only read the `asset` table. For the same reason it saves the new asset's ID before locking it, and it can't delete an asset through Immich: it deletes the file and lets Immich notice.
 * **The folder is not hidden** (`.locked`): Immich scans external libraries with `includeHidden: false`, so it would never import the moved file.
 * **One scan for all moves.** Each pass moves every due file, then scans the library once (admin key), waits until the `library`, `sidecar` and `metadataExtraction` queues have drained, and then locks.
 
@@ -30,6 +31,8 @@ A row goes `discovered → moved → imported → done`, or `skipped`. Each step
 2. **Move.** Rename the file, after checking it is still locked. If the file is already at the target, an earlier rename was cut short.
 3. **Import.** Scan, wait, then find the new asset by path and save its ID. It also checks that the old asset went offline, and notes it if not.
 4. **Lock.** `PUT /api/assets {visibility: locked}` with the owner's key.
+
+Trashed locked photos are handled separately, right after discovery. A pass lists those that have been in the trash for `trash_delay` and are still online. It checks each one is still in the trash, then deletes its file, sidecars and, if that is also in `Locked/`, a live photo's video. Each is recorded once (`deleted` or `left`) in the same state DB. Immich's library watcher then drops the row; without a watcher, the next scan takes it offline.
 
 ## Setup
 1. **DB role.** Pick a password, put it in the root `.env` as `LOCKED_MOVER_DB_PASSWORD`, and create the role once:

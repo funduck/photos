@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestExampleConfigLoads(t *testing.T) {
@@ -54,6 +55,18 @@ func TestValidatePaths(t *testing.T) {
 	err := cfg.Validate()
 	if err == nil || !strings.Contains(err.Error(), "paths.immich") || !strings.Contains(err.Error(), "paths.local") {
 		t.Fatalf("err = %v, want both paths rejected", err)
+	}
+}
+
+func TestValidateTrashDelay(t *testing.T) {
+	cfg := validConfig()
+	cfg.TrashDelay = Duration(-time.Minute)
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "trash_delay") {
+		t.Fatalf("err = %v, want a trash_delay error", err)
+	}
+	cfg.TrashDelay = 0
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("trash_delay 0: %v", err)
 	}
 }
 

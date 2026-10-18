@@ -31,7 +31,13 @@ const (
 	StatusFailedPermanent = "failed_permanent"
 )
 
-const schemaVersion = 1
+// Outcomes of a trashed locked asset, in the purged table.
+const (
+	PurgeDeleted = "deleted" // its files were deleted
+	PurgeLeft    = "left"    // outside a locked folder, so left alone; Note says why
+)
+
+const schemaVersion = 2
 
 // Move is one row of the moves table: one locked asset whose file is moved.
 type Move struct {
@@ -104,6 +110,15 @@ func (s *Store) migrate() error {
 			PRIMARY KEY (job, asset_id)
 		) WITHOUT ROWID;
 		CREATE INDEX IF NOT EXISTS moves_step_idx ON moves(job, step);`,
+		`CREATE TABLE IF NOT EXISTS purged (
+			job      TEXT    NOT NULL,
+			asset_id TEXT    NOT NULL,
+			path     TEXT    NOT NULL,
+			outcome  TEXT    NOT NULL,
+			note     TEXT    NOT NULL DEFAULT '',
+			at       INTEGER NOT NULL,
+			PRIMARY KEY (job, asset_id)
+		) WITHOUT ROWID;`,
 	}
 	for i := v; i < len(migrations); i++ {
 		if _, err := s.db.Exec(migrations[i]); err != nil {
@@ -260,6 +275,55 @@ func (s *Store) Counts(ctx context.Context, job string) (map[string]int, error) 
 			return nil, err
 		}
 		out[step] = n
+	}
+	return out, rows.Err()
+}
+
+// Purge is one row of the purged table: a trashed locked asset whose files
+// were deleted, or which was left alone.
+type Purge struct {
+	Job     string
+	AssetID string
+	Path    string // as Immich sees it
+	Outcome string
+	Note    string
+	At      int64
+}
+
+// Purged reports whether a trashed asset was dealt with already. Without a
+// library watcher Immich keeps the row of a deleted file until the next scan,
+// and an asset left alone would be warned about on every pass.
+func (s *Store) Purged(ctx context.Context, job, assetID string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT count(*) FROM purged WHERE job = ? AND asset_id = ?`, job, assetID).Scan(&n)
+	return n > 0, err
+}
+
+func (s *Store) RecordPurge(ctx context.Context, p Purge) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO purged (job, asset_id, path, outcome, note, at) VALUES (?, ?, ?, ?, ?, ?)`,
+		p.Job, p.AssetID, p.Path, p.Outcome, p.Note, time.Now().Unix())
+	return err
+}
+
+// Purges lists a job's purged rows with outcome, newest first.
+func (s *Store) Purges(ctx context.Context, job, outcome string) ([]Purge, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT job, asset_id, path, outcome, note, at FROM purged
+		  WHERE job = ? AND outcome = ? ORDER BY at DESC`, job, outcome)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Purge
+	for rows.Next() {
+		var p Purge
+		if err := rows.Scan(&p.Job, &p.AssetID, &p.Path, &p.Outcome, &p.Note, &p.At); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
 	}
 	return out, rows.Err()
 }

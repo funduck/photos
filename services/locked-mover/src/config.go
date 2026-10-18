@@ -48,6 +48,10 @@ type Config struct {
 	// files go to: Oleg/pixel/x.jpg becomes Oleg/Locked/pixel/x.jpg.
 	LockedDir string `yaml:"locked_dir"`
 	Paths     Paths  `yaml:"paths"`
+	// TrashDelay is how long a locked photo deleted from the photo viewer
+	// stays in the trash before its file is deleted. The Trash page does not
+	// show locked photos, so this is the only time it can still be restored.
+	TrashDelay Duration `yaml:"trash_delay"`
 
 	State StateConfig `yaml:"state"`
 	Jobs  []Job       `yaml:"jobs"`
@@ -82,6 +86,7 @@ func defaultConfig() Config {
 		QueueTimeout: Duration(30 * time.Minute),
 		DryRun:       true,
 		LockedDir:    "Locked",
+		TrashDelay:   Duration(time.Hour),
 		Paths:        Paths{Immich: "/mnt/media/library", Local: "/data"},
 		State: StateConfig{
 			Path:         "/state/state.db",
@@ -138,6 +143,9 @@ func (c Config) Validate() error {
 	}
 	if c.QueueTimeout.D() <= 0 {
 		errs = append(errs, errors.New("queue_timeout must be positive"))
+	}
+	if c.TrashDelay.D() < 0 {
+		errs = append(errs, errors.New("trash_delay must not be negative"))
 	}
 	switch {
 	case c.LockedDir == "" || c.LockedDir == "." || c.LockedDir == "..":

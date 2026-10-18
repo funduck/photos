@@ -19,6 +19,7 @@ var waitQueues = []string{"library", "sidecar", "metadataExtraction"}
 // AssetDB reads Immich's asset table; *ImmichDB in production.
 type AssetDB interface {
 	Locked(ctx context.Context, libraryID string) ([]DBAsset, error)
+	Trashed(ctx context.Context, libraryID string, before time.Time) ([]DBAsset, error)
 	ByID(ctx context.Context, id string) (DBAsset, bool, error)
 	ByPath(ctx context.Context, libraryID, path string) (DBAsset, bool, error)
 }
@@ -52,12 +53,12 @@ type Service struct {
 }
 
 type PassResult struct {
-	Planned, Moved, Locked, Skipped, Failed int
+	Planned, Moved, Locked, Skipped, Deleted, Failed int
 }
 
-// Pass runs one job: it records new locked assets, then takes every due row
-// one step further. Moves come first, then one library scan for all of them,
-// then the locks.
+// Pass runs one job: it records new locked assets, deletes the files of
+// trashed ones, then takes every due row one step further. Moves come first,
+// then one library scan for all of them, then the locks.
 func (s *Service) Pass(ctx context.Context, job Job) (PassResult, error) {
 	var res PassResult
 	log := s.log.With("job", job.Name)
@@ -77,6 +78,9 @@ func (s *Service) Pass(ctx context.Context, job Job) (PassResult, error) {
 	}
 
 	if err := s.discover(ctx, log, job, lib, owners, &res); err != nil {
+		return res, err
+	}
+	if err := s.purgeTrashed(ctx, log, job, lib, &res); err != nil {
 		return res, err
 	}
 	if s.cfg.DryRun {
@@ -192,6 +196,100 @@ func (s *Service) discover(ctx context.Context, log *slog.Logger, job Job, lib L
 		}
 	}
 	return nil
+}
+
+// purgeTrashed deletes the files of locked assets that have been in the trash
+// for trash_delay. The photo viewer trashes a locked photo instead of deleting
+// it, and the Trash page does not show locked photos, so it would sit there
+// unseen until the trash is emptied. No API key can delete a locked asset, so
+// the file is deleted here; Immich's library watcher then drops the row, or
+// the next scan takes it offline. Only files in a user's locked folder are
+// deleted: anything else is recorded and left alone. In a dry run it only logs.
+func (s *Service) purgeTrashed(ctx context.Context, log *slog.Logger, job Job, lib Library, res *PassResult) error {
+	assets, err := s.db.Trashed(ctx, lib.ID, s.now().Add(-s.cfg.TrashDelay.D()))
+	if err != nil {
+		return fmt.Errorf("list trashed locked assets: %w", err)
+	}
+	for _, a := range assets {
+		if done, err := s.store.Purged(ctx, job.Name, a.ID); err != nil {
+			return err
+		} else if done {
+			continue
+		}
+
+		p := Purge{Job: job.Name, AssetID: a.ID, Path: a.Path, Outcome: PurgeDeleted}
+		rel, inside := relPath(s.cfg.Paths.Immich, a.Path)
+		if !inside || !inLocked(rel, s.cfg.LockedDir) {
+			p.Outcome, p.Note = PurgeLeft, "trashed locked photo outside a "+s.cfg.LockedDir+
+				"/ folder: empty the trash, or delete the file by hand"
+		}
+
+		if s.cfg.DryRun {
+			if p.Outcome == PurgeLeft {
+				log.Info("would leave trashed", "asset", a.ID, "file", a.Path, "reason", p.Note)
+			} else {
+				log.Info("would delete trashed", "asset", a.ID, "file", a.Path, "trashed_at", a.TrashedAt)
+			}
+			res.Planned++
+			continue
+		}
+		if p.Outcome == PurgeLeft {
+			if err := s.store.RecordPurge(ctx, p); err != nil {
+				return err
+			}
+			log.Warn(p.Note, "asset", a.ID, "file", a.Path)
+			continue
+		}
+
+		files, err := s.purgeFiles(ctx, a)
+		if err != nil {
+			log.Error("delete trashed", "asset", a.ID, "file", a.Path, "err", err)
+			res.Failed++
+			continue
+		}
+		if files == nil {
+			continue // restored since it was listed
+		}
+		if err := s.store.RecordPurge(ctx, p); err != nil {
+			return err
+		}
+		log.Info("deleted trashed", "asset", a.ID, "files", strings.Join(files, ", "))
+		res.Deleted++
+	}
+	return nil
+}
+
+// purgeFiles deletes a trashed asset's file, its sidecars and, if it sits in
+// the locked folder too, a live photo's video file, as Immich's own delete
+// does. It checks first that the asset is still in the trash, and returns nil
+// if not. A file that is already gone is not an error.
+func (s *Service) purgeFiles(ctx context.Context, a DBAsset) ([]string, error) {
+	cur, found, err := s.db.ByID(ctx, a.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !found || cur.Status != "trashed" || cur.Visibility != "locked" {
+		return nil, nil
+	}
+
+	paths := []string{a.Path}
+	if rel, ok := relPath(s.cfg.Paths.Immich, a.MotionPath); ok && inLocked(rel, s.cfg.LockedDir) {
+		paths = append(paths, a.MotionPath)
+	}
+	deleted := []string{}
+	for _, p := range paths {
+		local := s.immichLocal(p)
+		for _, f := range append([]string{local}, sidecars(local)...) {
+			gone, err := removeFile(f)
+			if err != nil {
+				return nil, err
+			}
+			if gone {
+				deleted = append(deleted, f)
+			}
+		}
+	}
+	return deleted, nil
 }
 
 // moveDue moves the files of due discovered rows. A row whose file is already
