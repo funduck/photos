@@ -31,7 +31,7 @@ func (d Duration) D() time.Duration { return time.Duration(d) }
 
 type Config struct {
 	ImmichURL string `yaml:"immich_url"`
-	// AdminAPIKey scans libraries and reads queues, which only an admin can.
+	// AdminAPIKey lists and scans libraries, which only an admin can.
 	AdminAPIKey string `yaml:"admin_api_key"`
 	// APIKeys are one key per account whose photos may be locked. Each locks
 	// its own user's assets; the owner of an asset picks the key.
@@ -39,10 +39,12 @@ type Config struct {
 	// DBURL connects to Immich's Postgres as a read-only role: an API key cannot
 	// see locked assets, so the DB is how they are found. Startup refuses a
 	// role that can write.
-	DBURL        string   `yaml:"db_url"`
+	DBURL string `yaml:"db_url"`
+	// PollInterval is how often the move loop runs.
 	PollInterval Duration `yaml:"poll_interval"`
-	// QueueTimeout bounds the wait for Immich to import the moved files.
-	QueueTimeout Duration `yaml:"queue_timeout"`
+	// LockInterval is how often the lock loop checks the locked folder. A
+	// file there is on the timeline from its import until the next check.
+	LockInterval Duration `yaml:"lock_interval"`
 	DryRun       bool     `yaml:"dry_run"`
 	// LockedDir is the folder, inside each user's top-level folder, that moved
 	// files go to: Oleg/pixel/x.jpg becomes Oleg/Locked/pixel/x.jpg.
@@ -83,7 +85,7 @@ func defaultConfig() Config {
 	return Config{
 		ImmichURL:    "http://immich-server:2283",
 		PollInterval: Duration(15 * time.Minute),
-		QueueTimeout: Duration(30 * time.Minute),
+		LockInterval: Duration(time.Minute),
 		DryRun:       true,
 		LockedDir:    "Locked",
 		TrashDelay:   Duration(time.Hour),
@@ -141,8 +143,8 @@ func (c Config) Validate() error {
 	if c.PollInterval.D() <= 0 {
 		errs = append(errs, errors.New("poll_interval must be positive"))
 	}
-	if c.QueueTimeout.D() <= 0 {
-		errs = append(errs, errors.New("queue_timeout must be positive"))
+	if c.LockInterval.D() <= 0 {
+		errs = append(errs, errors.New("lock_interval must be positive"))
 	}
 	if c.TrashDelay.D() < 0 {
 		errs = append(errs, errors.New("trash_delay must not be negative"))

@@ -18,23 +18,8 @@ type Library struct {
 	ImportPaths []string `json:"importPaths"`
 }
 
-type Queue struct {
-	Name       string `json:"name"`
-	IsPaused   bool   `json:"isPaused"`
-	Statistics struct {
-		Active  int `json:"active"`
-		Waiting int `json:"waiting"`
-		Delayed int `json:"delayed"`
-	} `json:"statistics"`
-}
-
-// Pending is the number of jobs not yet finished.
-func (q Queue) Pending() int {
-	return q.Statistics.Active + q.Statistics.Waiting + q.Statistics.Delayed
-}
-
 // Immich is a minimal client for the handful of endpoints used here. The admin
-// key needs library.read, library.update and queue.read; an account key
+// key needs library.read and library.update; an account key
 // needs user.read and asset.update.
 type Immich struct {
 	base string
@@ -59,13 +44,6 @@ func (c *Immich) Libraries(ctx context.Context) ([]Library, error) {
 // ScanLibrary queues a scan; it returns before the scan has run. Admin only.
 func (c *Immich) ScanLibrary(ctx context.Context, id string) error {
 	return c.sendJSON(ctx, http.MethodPost, "/api/libraries/"+url.PathEscape(id)+"/scan", nil, nil)
-}
-
-// Queues reads the job queues. Admin only.
-func (c *Immich) Queues(ctx context.Context) ([]Queue, error) {
-	var out []Queue
-	err := c.getJSON(ctx, "/api/queues", &out)
-	return out, err
 }
 
 // Me returns the ID of the key's user.

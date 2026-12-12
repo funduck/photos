@@ -24,7 +24,8 @@ type world struct {
 	assets   []*DBAsset
 	nextID   int
 	scans    int
-	noImport bool // the scan takes files offline but imports nothing
+	noImport bool  // the scan takes files offline but imports nothing
+	down     error // returned by Libraries, as when Immich is not up yet
 }
 
 func newWorld(t *testing.T) *world {
@@ -99,17 +100,34 @@ func (w *world) ByID(_ context.Context, id string) (DBAsset, bool, error) {
 	return DBAsset{}, false, nil
 }
 
-func (w *world) ByPath(_ context.Context, libraryID, p string) (DBAsset, bool, error) {
+// InLocked matches like the SQL LIKE does: "%" can span folders.
+func (w *world) InLocked(_ context.Context, libraryID, root, lockedDir string) ([]DBAsset, error) {
+	var out []DBAsset
 	for _, a := range w.assets {
-		if a.LibraryID == libraryID && a.Path == p && !a.Deleted {
-			return *a, true, nil
+		rest, ok := strings.CutPrefix(a.Path, root+"/")
+		if a.LibraryID == libraryID && (a.Visibility == "timeline" || a.Visibility == "archive") &&
+			!a.Deleted && !a.IsOffline && ok && strings.Contains(rest, "/"+lockedDir+"/") {
+			out = append(out, *a)
 		}
 	}
-	return DBAsset{}, false, nil
+	return out, nil
 }
 
-func (w *world) Libraries(context.Context) ([]Library, error) { return []Library{w.lib}, nil }
-func (w *world) Queues(context.Context) ([]Queue, error)      { return nil, nil }
+func (w *world) byPath(libraryID, p string) (DBAsset, bool) {
+	for _, a := range w.assets {
+		if a.LibraryID == libraryID && a.Path == p && !a.Deleted {
+			return *a, true
+		}
+	}
+	return DBAsset{}, false
+}
+
+func (w *world) Libraries(context.Context) ([]Library, error) {
+	if w.down != nil {
+		return nil, w.down
+	}
+	return []Library{w.lib}, nil
+}
 
 // ScanLibrary does what Immich's scan does to the asset table: a missing file
 // goes offline and to the trash, and a new file, outside hidden folders,
@@ -139,7 +157,7 @@ func (w *world) ScanLibrary(_ context.Context, id string) error {
 			return nil
 		}
 		rel, _ := filepath.Rel(w.root, p)
-		if _, found, _ := w.ByPath(context.Background(), id, path.Join("/mnt/media/library", rel)); !found {
+		if _, found := w.byPath(id, path.Join("/mnt/media/library", rel)); !found {
 			w.add(filepath.ToSlash(rel), "timeline")
 		}
 		return nil
@@ -199,7 +217,7 @@ func pass(t *testing.T, s *Service) PassResult {
 	return res
 }
 
-func TestPassMovesImportsAndLocks(t *testing.T) {
+func TestMoveThenLock(t *testing.T) {
 	w := newWorld(t)
 	w.write("Oleg/pixel/a.jpg")
 	w.write("Oleg/pixel/b.jpg")
@@ -207,10 +225,11 @@ func TestPassMovesImportsAndLocks(t *testing.T) {
 	w.add("Oleg/pixel/b.jpg", "timeline")
 	acct := &account{w: w, id: "u1"}
 	s := newService(t, w, acct)
+	l := NewLocker(s)
 
 	res := pass(t, s)
-	if res.Moved != 1 || res.Locked != 1 || res.Failed != 0 {
-		t.Fatalf("result = %+v, want 1 moved, 1 locked", res)
+	if res.Moved != 1 || res.Failed != 0 {
+		t.Fatalf("result = %+v, want 1 moved", res)
 	}
 	if w.exists("Oleg/pixel/a.jpg") || !w.exists("Oleg/Locked/pixel/a.jpg") {
 		t.Fatal("file was not moved into Oleg/Locked/pixel")
@@ -218,21 +237,28 @@ func TestPassMovesImportsAndLocks(t *testing.T) {
 	if !w.exists("Oleg/pixel/b.jpg") {
 		t.Fatal("an unlocked photo was moved")
 	}
-	if !old.IsOffline {
-		t.Fatal("old asset is not offline")
+	if !old.IsOffline || w.scans != 1 {
+		t.Fatalf("old asset offline %v, scans %d; want offline after one scan", old.IsOffline, w.scans)
 	}
-	m, _, _ := s.store.Lookup(context.Background(), job.Name, old.ID)
-	if m.Step != StepDone || m.NewID == "" || m.Note != "" {
-		t.Fatalf("row = %+v, want done with a new ID and no note", m)
-	}
-	if n, _, _ := w.ByID(context.Background(), m.NewID); n.Visibility != "locked" || n.Path != "/mnt/media/library/Oleg/Locked/pixel/a.jpg" {
-		t.Fatalf("new asset = %+v, want locked in the locked folder", n)
+	if m, _, _ := s.store.Lookup(context.Background(), job.Name, old.ID); m.Step != StepDone || m.Note != "" {
+		t.Fatalf("row = %+v, want done with no note", m)
 	}
 
-	// The new asset is locked but in the locked folder, and the old one is in
-	// the trash: nothing more to do, not even a scan.
-	if res := pass(t, s); res != (PassResult{}) || w.scans != 1 || acct.locks != 1 {
-		t.Fatalf("second pass = %+v, scans %d, locks %d; want nothing", res, w.scans, acct.locks)
+	// The scan imported the moved file; the lock loop locks it.
+	if res := lockPass(t, l); res.Locked != 1 || acct.locks != 1 {
+		t.Fatalf("lock pass = %+v, locks %d; want 1 locked", res, acct.locks)
+	}
+	n, found := w.byPath(w.lib.ID, "/mnt/media/library/Oleg/Locked/pixel/a.jpg")
+	if !found || n.Visibility != "locked" {
+		t.Fatalf("new asset = %+v, want locked", n)
+	}
+
+	// Nothing more to do in either loop, not even a scan.
+	if res := pass(t, s); res != (PassResult{}) || w.scans != 1 {
+		t.Fatalf("second pass = %+v, scans %d; want nothing", res, w.scans)
+	}
+	if res := lockPass(t, l); res != (LockResult{}) || acct.locks != 1 {
+		t.Fatalf("second lock pass = %+v, locks %d; want nothing", res, acct.locks)
 	}
 }
 
@@ -331,31 +357,8 @@ func TestResumesAfterCrashBetweenRenameAndRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if res := pass(t, s); res.Moved != 1 || res.Locked != 1 {
-		t.Fatalf("result = %+v, want the move resumed and locked", res)
-	}
-}
-
-func TestNotImportedIsRetried(t *testing.T) {
-	w := newWorld(t)
-	w.write("Oleg/pixel/a.jpg")
-	old := w.add("Oleg/pixel/a.jpg", "locked")
-	w.noImport = true
-	s := newService(t, w, &account{w: w, id: "u1"})
-
-	if res := pass(t, s); res.Failed != 1 {
-		t.Fatalf("result = %+v, want 1 failed", res)
-	}
-	m, _, _ := s.store.Lookup(context.Background(), job.Name, old.ID)
-	if m.Step != StepMoved || m.Status != StatusFailed || m.NextRetry == 0 {
-		t.Fatalf("row = %+v, want moved and waiting to retry", m)
-	}
-
-	// Once the backoff is over, the next pass scans again and finishes.
-	w.noImport = false
-	s.now = func() time.Time { return time.Now().Add(time.Hour) }
-	if res := pass(t, s); res.Locked != 1 {
-		t.Fatalf("retry = %+v, want 1 locked", res)
+	if res := pass(t, s); res.Moved != 1 || res.Failed != 0 {
+		t.Fatalf("result = %+v, want the move resumed", res)
 	}
 }
 
@@ -376,8 +379,8 @@ func TestEmbeddedMotionPhotoIsMoved(t *testing.T) {
 	a.MotionPath = "/data/encoded-video/u1/aa/bb/x-MP.mp4"
 	s := newService(t, w, &account{w: w, id: "u1"})
 
-	if res := pass(t, s); res.Moved != 1 || res.Locked != 1 || res.Skipped != 0 {
-		t.Fatalf("result = %+v, want moved and locked", res)
+	if res := pass(t, s); res.Moved != 1 || res.Skipped != 0 {
+		t.Fatalf("result = %+v, want moved", res)
 	}
 	if !w.exists("Oleg/Locked/pixel/PXL_1.MP.jpg") {
 		t.Fatal("motion photo was not moved")

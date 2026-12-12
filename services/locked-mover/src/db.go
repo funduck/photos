@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -49,6 +51,47 @@ func OpenImmichDB(ctx context.Context, dsn string) (*ImmichDB, error) {
 		return nil, err
 	}
 	return d, nil
+}
+
+// WaitImmichDB is OpenImmichDB that waits while the database can't be
+// reached: after a reboot this container often starts before Postgres does,
+// or while it is still starting up. Any other error, such as a role that can
+// write, is returned at once. The wait is logged when it starts, every
+// logEvery while it lasts, and when it ends.
+func WaitImmichDB(ctx context.Context, dsn string, log *slog.Logger, logEvery time.Duration) (*ImmichDB, error) {
+	start := time.Now()
+	var lastLog time.Time
+	wait := 2 * time.Second
+	for {
+		d, err := OpenImmichDB(ctx, dsn)
+		if err == nil {
+			if !lastLog.IsZero() {
+				log.Info("immich db reachable", "waited", time.Since(start).Round(time.Second))
+			}
+			return d, nil
+		}
+		if !retryableDBError(err) {
+			return nil, err
+		}
+		if time.Since(lastLog) >= logEvery {
+			log.Warn("immich db not reachable yet, waiting", "waited", time.Since(start).Round(time.Second), "err", err)
+			lastLog = time.Now()
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
+		wait = min(wait*2, time.Minute)
+	}
+}
+
+// retryableDBError reports whether err is a failure to connect: the host
+// can't be resolved or reached, or Postgres is still starting up. pgx wraps
+// all of those in a ConnectError.
+func retryableDBError(err error) bool {
+	var ce *pgconn.ConnectError
+	return errors.As(err, &ce)
 }
 
 func (d *ImmichDB) Close() error { return d.db.Close() }
@@ -140,15 +183,36 @@ func (d *ImmichDB) ByID(ctx context.Context, id string) (DBAsset, bool, error) {
 	return a, err == nil, err
 }
 
-// ByPath returns the library's asset at path that is not in the trash.
-func (d *ImmichDB) ByPath(ctx context.Context, libraryID, path string) (DBAsset, bool, error) {
-	a, err := scanAsset(d.db.QueryRowContext(ctx,
+// InLocked lists the library's assets in a user's locked folder that are on
+// the timeline or archived, so not locked yet, and not in the trash or
+// offline. A live photo's video part is hidden and stays as it is. LIKE's %
+// can span folders, so the caller checks each path with inLocked.
+func (d *ImmichDB) InLocked(ctx context.Context, libraryID, root, lockedDir string) ([]DBAsset, error) {
+	rows, err := d.db.QueryContext(ctx,
 		`SELECT `+assetColumns+assetFrom+`
-		  WHERE a."libraryId" = $1 AND a."originalPath" = $2 AND a."deletedAt" IS NULL`, libraryID, path))
-	if errors.Is(err, sql.ErrNoRows) {
-		return DBAsset{}, false, nil
+		  WHERE a."libraryId" = $1 AND a.visibility IN ('timeline', 'archive')
+		    AND a."deletedAt" IS NULL AND NOT a."isOffline"
+		    AND a."originalPath" LIKE $2 ESCAPE '\'
+		  ORDER BY a."originalPath"`, libraryID, likeEscape(root)+"/%/"+likeEscape(lockedDir)+"/%")
+	if err != nil {
+		return nil, err
 	}
-	return a, err == nil, err
+	defer rows.Close()
+
+	var out []DBAsset
+	for rows.Next() {
+		a, err := scanAsset(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// likeEscape makes s match itself in a LIKE pattern with ESCAPE '\'.
+func likeEscape(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
 
 func scanAsset(r interface{ Scan(...any) error }) (DBAsset, error) {

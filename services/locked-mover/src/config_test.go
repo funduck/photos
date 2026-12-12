@@ -70,6 +70,14 @@ func TestValidateTrashDelay(t *testing.T) {
 	}
 }
 
+func TestValidateLockInterval(t *testing.T) {
+	cfg := validConfig()
+	cfg.LockInterval = 0
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "lock_interval") {
+		t.Fatalf("err = %v, want a lock_interval error", err)
+	}
+}
+
 func validConfig() Config {
 	cfg := defaultConfig()
 	cfg.AdminAPIKey = "admin"

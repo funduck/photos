@@ -2,33 +2,26 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"path"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 )
-
-// waitQueues are the Immich queues that turn a moved file into a new asset.
-// The asset row exists once they drain; thumbnails and ML can come later.
-var waitQueues = []string{"library", "sidecar", "metadataExtraction"}
 
 // AssetDB reads Immich's asset table; *ImmichDB in production.
 type AssetDB interface {
 	Locked(ctx context.Context, libraryID string) ([]DBAsset, error)
 	Trashed(ctx context.Context, libraryID string, before time.Time) ([]DBAsset, error)
+	InLocked(ctx context.Context, libraryID, root, lockedDir string) ([]DBAsset, error)
 	ByID(ctx context.Context, id string) (DBAsset, bool, error)
-	ByPath(ctx context.Context, libraryID, path string) (DBAsset, bool, error)
 }
 
 // AdminAPI is what the admin key is used for; *Immich in production.
 type AdminAPI interface {
 	Libraries(ctx context.Context) ([]Library, error)
 	ScanLibrary(ctx context.Context, id string) error
-	Queues(ctx context.Context) ([]Queue, error)
 }
 
 // AccountAPI is what an account's key is used for; *Immich in production.
@@ -45,20 +38,19 @@ type Service struct {
 	store    *Store
 	log      *slog.Logger
 	now      func() time.Time
-
-	// settle is the wait after queuing a scan, before the first queue check;
-	// queuePoll the wait between checks; progressEvery how often a long wait
-	// is logged.
-	settle, queuePoll, progressEvery time.Duration
+	// outage is the move loop's; passAll fills it in.
+	outage outage
 }
 
 type PassResult struct {
-	Planned, Moved, Locked, Skipped, Deleted, Failed int
+	Planned, Moved, Skipped, Deleted, Failed int
 }
 
-// Pass runs one job: it records new locked assets, deletes the files of
-// trashed ones, then takes every due row one step further. Moves come first,
-// then one library scan for all of them, then the locks.
+// Pass is the move loop for one job: it records new locked assets, deletes
+// the files of trashed ones, moves the files of due rows into the locked
+// folder, and queues one library scan for all of them. It does not wait for
+// the scan: locking what Immich imports from the locked folder is the lock
+// loop's job (Locker).
 func (s *Service) Pass(ctx context.Context, job Job) (PassResult, error) {
 	var res PassResult
 	log := s.log.With("job", job.Name)
@@ -89,10 +81,14 @@ func (s *Service) Pass(ctx context.Context, job Job) (PassResult, error) {
 	if err := s.moveDue(ctx, log, job, &res); err != nil {
 		return res, err
 	}
-	if err := s.importDue(ctx, log, job, lib, &res); err != nil {
-		return res, err
+	if res.Moved > 0 {
+		// With the library watcher on, Immich has already seen the moves; the
+		// scan is for a library without one.
+		if err := s.admin.ScanLibrary(ctx, lib.ID); err != nil {
+			log.Warn("scan library", "err", err)
+		}
 	}
-	return res, s.lockDue(ctx, log, job, owners, &res)
+	return res, nil
 }
 
 // library resolves a library name or UUID.
@@ -136,7 +132,7 @@ func (s *Service) owners(ctx context.Context) (map[string]AccountAPI, error) {
 // discover records a row for each locked asset seen for the first time,
 // either with its target path or as skipped. In a dry run it only logs.
 // Assets whose owner has no key are left unrecorded, so they are picked up
-// once a key is added: moving one would leave the new asset unlocked.
+// once a key is added: the lock loop could not lock the new asset.
 func (s *Service) discover(ctx context.Context, log *slog.Logger, job Job, lib Library, owners map[string]AccountAPI, res *PassResult) error {
 	assets, err := s.db.Locked(ctx, lib.ID)
 	if err != nil {
@@ -307,13 +303,13 @@ func (s *Service) moveDue(ctx context.Context, log *slog.Logger, job Job, res *P
 				return err
 			}
 		case note != "":
-			if err := s.store.Advance(ctx, job.Name, m.AssetID, StepSkipped, "", note); err != nil {
+			if err := s.store.Advance(ctx, job.Name, m.AssetID, StepSkipped, note); err != nil {
 				return err
 			}
 			log.Info("skipped", "asset", m.AssetID, "file", m.OldPath, "reason", note)
 			res.Skipped++
 		default:
-			if err := s.store.Advance(ctx, job.Name, m.AssetID, StepMoved, "", ""); err != nil {
+			if err := s.store.Advance(ctx, job.Name, m.AssetID, StepDone, ""); err != nil {
 				return err
 			}
 			log.Info("moved", "asset", m.AssetID, "from", m.OldPath, "to", m.NewPath)
@@ -354,101 +350,6 @@ func (s *Service) move(ctx context.Context, m Move) (string, error) {
 	return "", moveFile(src, dst)
 }
 
-// importDue scans the library once for all moved rows, waits for Immich, and
-// saves each new asset's ID. The ID is saved before locking because no API
-// key can look the asset up afterwards.
-func (s *Service) importDue(ctx context.Context, log *slog.Logger, job Job, lib Library, res *PassResult) error {
-	rows, err := s.store.Due(ctx, job.Name, StepMoved, s.now())
-	if err != nil || len(rows) == 0 {
-		return err
-	}
-	if err := s.admin.ScanLibrary(ctx, lib.ID); err != nil {
-		return fmt.Errorf("scan library: %w", err)
-	}
-	if err := s.waitIdle(ctx, log); err != nil {
-		return err
-	}
-
-	for _, m := range rows {
-		a, found, err := s.db.ByPath(ctx, lib.ID, m.NewPath)
-		if err != nil {
-			return err
-		}
-		if !found {
-			if err := s.fail(ctx, log, m, fmt.Errorf("Immich has not imported %s yet", m.NewPath), res); err != nil {
-				return err
-			}
-			continue
-		}
-		note, err := s.oldAssetNote(ctx, m)
-		if err != nil {
-			return err
-		}
-		step := StepImported
-		if a.Visibility == "locked" {
-			step = StepDone // locked by hand before this pass got to it
-		}
-		if err := s.store.Advance(ctx, job.Name, m.AssetID, step, a.ID, note); err != nil {
-			return err
-		}
-		log.Info("imported", "asset", m.AssetID, "new_asset", a.ID, "file", m.NewPath)
-		if note != "" {
-			log.Warn(note, "asset", m.AssetID)
-		}
-	}
-	return nil
-}
-
-// oldAssetNote checks that the scan took the old asset offline. Immich then
-// trashes it, and emptying the trash removes it. An API key cannot delete it
-// sooner: it is locked, and only a PIN-elevated session can touch it.
-func (s *Service) oldAssetNote(ctx context.Context, m Move) (string, error) {
-	a, found, err := s.db.ByID(ctx, m.AssetID)
-	if err != nil || !found || a.IsOffline {
-		return "", err
-	}
-	return "old asset is still online after the scan: remove it from the Locked folder by hand", nil
-}
-
-// lockDue locks the new assets of due imported rows.
-func (s *Service) lockDue(ctx context.Context, log *slog.Logger, job Job, owners map[string]AccountAPI, res *PassResult) error {
-	rows, err := s.store.Due(ctx, job.Name, StepImported, s.now())
-	if err != nil {
-		return err
-	}
-	for _, m := range rows {
-		if err := s.lock(ctx, m, owners); err != nil {
-			if err := s.fail(ctx, log, m, err, res); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := s.store.Advance(ctx, job.Name, m.AssetID, StepDone, "", ""); err != nil {
-			return err
-		}
-		log.Info("locked", "asset", m.AssetID, "new_asset", m.NewID, "file", m.NewPath)
-		res.Locked++
-	}
-	return nil
-}
-
-func (s *Service) lock(ctx context.Context, m Move, owners map[string]AccountAPI) error {
-	a, found, err := s.db.ByID(ctx, m.NewID)
-	switch {
-	case err != nil:
-		return err
-	case !found || a.Deleted:
-		return fmt.Errorf("new asset %s is gone", m.NewID)
-	case a.Visibility == "locked":
-		return nil
-	}
-	acct := owners[m.OwnerID]
-	if acct == nil {
-		return fmt.Errorf("no API key for owner %s", m.OwnerID)
-	}
-	return acct.Lock(ctx, []string{m.NewID})
-}
-
 func (s *Service) fail(ctx context.Context, log *slog.Logger, m Move, cause error, res *PassResult) error {
 	status, err := s.store.MarkFailed(ctx, m.Job, m.AssetID, cause, s.cfg.State)
 	if err != nil {
@@ -469,58 +370,4 @@ func (s *Service) local(rel string) string {
 func (s *Service) immichLocal(p string) string {
 	rel, _ := relPath(s.cfg.Paths.Immich, p)
 	return s.local(rel)
-}
-
-// waitIdle waits until the queues a scan feeds have been empty for two checks
-// in a row: a job finishing in one queue can enqueue the next one's.
-func (s *Service) waitIdle(ctx context.Context, log *slog.Logger) error {
-	start := s.now()
-	deadline := start.Add(s.cfg.QueueTimeout.D())
-	wait := s.settle
-	idle := 0
-	var lastNames string
-	var lastLog time.Time
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(wait):
-		}
-		wait = s.queuePoll
-
-		queues, err := s.admin.Queues(ctx)
-		if err != nil {
-			return fmt.Errorf("read queues: %w", err)
-		}
-		var busy, names, paused []string
-		for _, q := range queues {
-			if !slices.Contains(waitQueues, q.Name) || q.Pending() == 0 {
-				continue
-			}
-			busy = append(busy, fmt.Sprintf("%s: %d pending", q.Name, q.Pending()))
-			names = append(names, q.Name)
-			if q.IsPaused {
-				paused = append(paused, q.Name)
-			}
-		}
-		if len(busy) == 0 {
-			if idle++; idle == 2 {
-				return nil
-			}
-			continue
-		}
-		idle = 0
-		if n := strings.Join(names, ","); n != lastNames || s.now().Sub(lastLog) >= s.progressEvery {
-			log.Info("waiting for Immich", "busy", strings.Join(busy, "; "),
-				"waited", s.now().Sub(start).Round(time.Second))
-			if len(paused) > 0 && n != lastNames {
-				log.Warn("Immich queues are paused and will not drain until resumed (Administration -> Job Queues)",
-					"paused", strings.Join(paused, ","))
-			}
-			lastNames, lastLog = n, s.now()
-		}
-		if s.now().After(deadline) {
-			return errors.New("Immich still busy after " + s.cfg.QueueTimeout.D().String() + "; trying again next pass")
-		}
-	}
 }

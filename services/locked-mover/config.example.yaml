@@ -4,12 +4,12 @@
 # Reached over the compose network; no need to go through Caddy.
 immich_url: http://immich-server:2283
 
-# Scans libraries and reads job queues, which only an admin can. An admin's
-# key with library.read, library.update, queue.read.
+# Lists and scans libraries, which only an admin can. An admin's key with
+# library.read and library.update.
 admin_api_key: ${LOCKED_MOVER_ADMIN_API_KEY}
 
 # One key per account whose locked photos are moved, with user.read and
-# asset.update. The owner of a photo picks the key that locks its new asset.
+# asset.update. The owner of a photo picks the key that locks it.
 # An empty entry (variable not set) is ignored. docker-compose.yml passes one
 # variable per account.
 api_keys:
@@ -20,10 +20,14 @@ api_keys:
 # as the read-only role db-role.sh creates.
 db_url: postgres://locked_mover_ro:${LOCKED_MOVER_DB_PASSWORD}@database:5432/immich?sslmode=disable
 
+# How often the move loop moves the files of photos locked in Immich into the
+# locked folder.
 poll_interval: 15m
-# How long to wait for Immich to import the moved files before trying again
-# next pass.
-queue_timeout: 30m
+# How often the lock loop locks every photo whose file is in the locked
+# folder, moved there by the move loop or by hand. Until then it is on the
+# timeline. A photo unlocked in Immich is locked again: to unlock one, move its
+# file out of the locked folder.
+lock_interval: 1m
 # Logs what would be moved and changes nothing, not even state. Flip once the
 # log lists the right photos.
 dry_run: true

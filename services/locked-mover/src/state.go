@@ -12,14 +12,13 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// Steps a move goes through, in order. A row is created at StepDiscovered
-// with its target path already chosen, so a move cut short by a crash resumes
-// with the same target.
+// Steps of a move. A row is created at StepDiscovered with its target path
+// already chosen, so a move cut short by a crash resumes with the same target.
+// Locking what Immich imports from the target is the lock loop's job, which
+// needs no state.
 const (
 	StepDiscovered = "discovered" // target chosen, file not moved yet
-	StepMoved      = "moved"      // file at the target, not imported yet
-	StepImported   = "imported"   // new asset ID known, not locked yet
-	StepDone       = "done"       // new asset locked
+	StepDone       = "done"       // file at the target
 	StepSkipped    = "skipped"    // never moved; Note says why
 )
 
@@ -37,7 +36,7 @@ const (
 	PurgeLeft    = "left"    // outside a locked folder, so left alone; Note says why
 )
 
-const schemaVersion = 2
+const schemaVersion = 3
 
 // Move is one row of the moves table: one locked asset whose file is moved.
 type Move struct {
@@ -48,7 +47,7 @@ type Move struct {
 	Status  string
 	OldPath string // as Immich sees it
 	NewPath string // as Immich sees it
-	NewID   string
+	NewID   string // set by older versions, which also locked the new asset
 	// Note is the reason for a skip, or a warning on a finished move.
 	Note      string
 	Attempts  int
@@ -119,6 +118,10 @@ func (s *Store) migrate() error {
 			at       INTEGER NOT NULL,
 			PRIMARY KEY (job, asset_id)
 		) WITHOUT ROWID;`,
+		// The import and lock steps moved to the lock loop: a row past the
+		// move is done, and the lock loop locks whatever it left behind.
+		`UPDATE moves SET step = 'done', status = 'ok', attempts = 0, last_error = '', next_retry = 0
+		  WHERE step IN ('moved', 'imported');`,
 	}
 	for i := v; i < len(migrations); i++ {
 		if _, err := s.db.Exec(migrations[i]); err != nil {
@@ -163,21 +166,20 @@ func (s *Store) Insert(ctx context.Context, m Move) error {
 	return err
 }
 
-// Advance moves a row on to step, saving newID if it is set, and clears its
+// Advance moves a row on to step, saving note if it is set, and clears its
 // failures: each step gets its own max_attempts.
-func (s *Store) Advance(ctx context.Context, job, assetID, step, newID, note string) error {
+func (s *Store) Advance(ctx context.Context, job, assetID, step, note string) error {
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE moves SET
 		   step       = ?,
 		   status     = ?,
-		   new_id     = CASE WHEN ? = '' THEN new_id ELSE ? END,
 		   note       = CASE WHEN ? = '' THEN note ELSE ? END,
 		   attempts   = 0,
 		   last_error = '',
 		   next_retry = 0,
 		   updated_at = ?
 		 WHERE job = ? AND asset_id = ?`,
-		step, StatusOK, newID, newID, note, note, time.Now().Unix(), job, assetID)
+		step, StatusOK, note, note, time.Now().Unix(), job, assetID)
 	return err
 }
 

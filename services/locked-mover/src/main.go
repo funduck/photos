@@ -1,6 +1,7 @@
-// Command locked-mover moves the files of assets locked in Immich into each
-// user's locked folder, and locks the assets Immich imports from there. See
-// ../README.md.
+// Command locked-mover keeps each user's locked folder and Immich's Locked
+// folder the same. Two independent loops: the move loop moves the files of
+// assets locked in Immich into the locked folder, and the lock loop locks
+// every asset whose file is there. See ../README.md.
 package main
 
 import (
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -68,39 +70,53 @@ func run() error {
 		return printReport(ctx, store, cfg)
 	}
 
-	db, err := OpenImmichDB(ctx, cfg.DBURL)
+	db, err := WaitImmichDB(ctx, cfg.DBURL, log, 10*time.Minute)
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("immich db: %w", err)
 	}
 	defer db.Close()
 
 	s := &Service{
-		cfg:           cfg,
-		db:            db,
-		admin:         NewImmich(cfg.ImmichURL, cfg.AdminAPIKey, nil),
-		store:         store,
-		log:           log,
-		now:           time.Now,
-		settle:        5 * time.Second,
-		queuePoll:     5 * time.Second,
-		progressEvery: time.Minute,
+		cfg:   cfg,
+		db:    db,
+		admin: NewImmich(cfg.ImmichURL, cfg.AdminAPIKey, nil),
+		store: store,
+		log:   log,
+		now:   time.Now,
 	}
 	for _, k := range cfg.APIKeys {
 		s.accounts = append(s.accounts, NewImmich(cfg.ImmichURL, k, nil))
 	}
+	locker := NewLocker(s)
 	for _, j := range cfg.Jobs {
 		log.Info("job", "job", j.Name, "library", j.Library, "locked_dir", cfg.LockedDir, "dry_run", cfg.DryRun)
 	}
 
-	for {
+	if *once {
 		passAll(ctx, s)
-		if *once {
-			return nil
-		}
+		lockAll(ctx, locker, log)
+		return nil
+	}
+
+	// The loops are independent: a slow move pass does not hold up the locks.
+	var wg sync.WaitGroup
+	wg.Go(func() { every(ctx, cfg.PollInterval.D(), func() { passAll(ctx, s) }) })
+	wg.Go(func() { every(ctx, cfg.LockInterval.D(), func() { lockAll(ctx, locker, log) }) })
+	wg.Wait()
+	return nil
+}
+
+// every runs f now and then every d after it returns, until ctx is done.
+func every(ctx context.Context, d time.Duration, f func()) {
+	for {
+		f()
 		select {
 		case <-ctx.Done():
-			return nil
-		case <-time.After(cfg.PollInterval.D()):
+			return
+		case <-time.After(d):
 		}
 	}
 }
@@ -108,6 +124,9 @@ func run() error {
 // passAll runs one pass per job. A failing job is logged and retried next
 // poll; it does not hold up the others.
 func passAll(ctx context.Context, s *Service) {
+	if s.outage == nil {
+		s.outage = outage{}
+	}
 	for _, j := range s.cfg.Jobs {
 		res, err := s.Pass(ctx, j)
 		if errors.Is(err, context.Canceled) {
@@ -115,13 +134,35 @@ func passAll(ctx context.Context, s *Service) {
 		}
 		if err != nil {
 			s.log.Error("pass failed", "job", j.Name, "err", err)
+			s.outage.failed(j.Name, s.now())
 			continue
+		}
+		if since, ok := s.outage.recovered(j.Name); ok {
+			s.log.Info("pass works again", "job", j.Name, "failing_since", since.Format(time.DateTime))
 		}
 		if res != (PassResult{}) {
 			s.log.Info("pass done", "job", j.Name, "would_do", res.Planned, "moved", res.Moved,
-				"locked", res.Locked, "skipped", res.Skipped, "deleted", res.Deleted, "failed", res.Failed)
+				"skipped", res.Skipped, "deleted", res.Deleted, "failed", res.Failed)
 		}
 	}
+}
+
+// outage holds, per job, when its passes started failing. A pass with nothing
+// to do logs nothing, so without a line when they work again the log would
+// end on the last error, as if the service were still down.
+type outage map[string]time.Time
+
+func (o outage) failed(job string, now time.Time) {
+	if _, ok := o[job]; !ok {
+		o[job] = now
+	}
+}
+
+// recovered forgets a job's outage, and returns when it started, if it had one.
+func (o outage) recovered(job string) (time.Time, bool) {
+	since, ok := o[job]
+	delete(o, job)
+	return since, ok
 }
 
 func printReport(ctx context.Context, store *Store, cfg Config) error {
@@ -131,8 +172,8 @@ func printReport(ctx context.Context, store *Store, cfg Config) error {
 			return err
 		}
 		fmt.Printf("%s (library %q)\n", j.Name, j.Library)
-		fmt.Printf("  done %d, in progress %d, skipped %d\n", counts[StepDone],
-			counts[StepDiscovered]+counts[StepMoved]+counts[StepImported], counts[StepSkipped])
+		fmt.Printf("  moved %d, in progress %d, skipped %d\n", counts[StepDone],
+			counts[StepDiscovered], counts[StepSkipped])
 
 		failures, err := store.Failures(ctx, j.Name)
 		if err != nil {
